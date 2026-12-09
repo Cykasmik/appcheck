@@ -1,0 +1,5 @@
+# One app per line:  name  url
+# Use READ-ONLY URLs: a search API or "get one record" API is ideal.
+# Find an app's API: open the app, press F12 > Network > Fetch/XHR, search for something, copy the request URL.
+records   https://records.example.com/api/search?q=test
+cm9       https://cm.example.com/ServiceAPI/Record?q=anyWord:test&format=json

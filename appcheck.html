@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>App compatibility check: identity broker relay</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --muted:#57606a; --line:#d0d7de; }
+  body { font: 14px/1.45 system-ui, "Segoe UI", sans-serif; margin: 24px auto; max-width: 1200px; padding: 0 16px; color: #1f2328; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.lead { color: var(--muted); margin: 0 0 16px; }
+  textarea { width: 100%; min-height: 140px; font: 13px ui-monospace, Consolas, monospace; box-sizing: border-box; padding: 8px; }
+  .bar { display: flex; gap: 8px; align-items: center; margin: 10px 0 18px; flex-wrap: wrap; }
+  button { font: inherit; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: #f6f8fa; cursor: pointer; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; vertical-align: top; padding: 8px; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; background: #f6f8fa; }
+  .v { font-weight: 600; white-space: nowrap; }
+  .v.READY { color: var(--ok); } .v.READY_NEEDS_MAPPING { color: var(--ok); }
+  .v.NEEDS_CORS, .v.SESSION_APP, .v.NEEDS_LOGIN, .v.NOT_AN_API { color: var(--warn); }
+  .v.UNREACHABLE_OR_CERT, .v.ERROR { color: var(--bad); }
+  .muted { color: var(--muted); } code { font: 12px ui-monospace, Consolas, monospace; }
+  .note { background: #fff8c5; border: 1px solid #d4a72c66; padding: 10px 12px; border-radius: 6px; margin: 12px 0; }
+</style>
+</head>
+<body>
+<h1>App compatibility check: identity broker relay</h1>
+<p class="lead">Runs in <b>your</b> Chrome, with <b>your</b> certificate, exactly as the broker's relay would. Read-only GET requests; nothing is sent anywhere else.</p>
+
+<div class="note" id="originNote"></div>
+
+<label for="urls"><b>Apps to check</b>: one per line, <code>name url</code> or just <code>url</code>. Use read-only URLs (a search or "get record" API URL is best).</label>
+<textarea id="urls" spellcheck="false" placeholder="records  https://records.example.com/api/search?q=test
+cm9      https://cm.example.com/ServiceAPI/Record?q=anyWord:test&amp;format=json"></textarea>
+<div class="bar">
+  <button class="primary" id="run">Run checks</button>
+  <button id="copy" disabled>Copy report</button>
+  <span class="muted" id="status"></span>
+</div>
+<p class="muted">If Chrome shows a <b>certificate picker</b> or <b>PIN prompt</b> during the run, note which app. The agent will hit the same prompt; the fix is the Chrome policy <code>AutoSelectCertificateForUrls</code> set by your desktop team.</p>
+
+<table id="out" hidden>
+  <thead><tr><th>App</th><th>Verdict</th><th>What happened</th><th>Data</th><th>What to do</th></tr></thead>
+  <tbody></tbody>
+</table>
+
+<script>
+(() => {
+  const RELAY_HEADER = "X-Acting-Via"; // the header the broker relay adds; it forces a CORS preflight
+  const fromFile = location.protocol === "file:" || location.origin === "null";
+  const origin = fromFile ? "file:// (opened from a file)" : location.origin;
+  document.getElementById("originNote").innerHTML =
+    `This page's origin is <code>${esc(origin)}</code>. The CORS result below is for <b>this</b> origin. ` +
+    (fromFile
+      ? `Opened from a file, apps that allow-list LibreChat will still show as <b>blocked here</b>. For the exact answer for LibreChat's address, run <code>appcheck.ps1</code>, or host this page on the LibreChat server.`
+      : `If this is not the LibreChat address, use <code>appcheck.ps1 -LibreChatOrigin ...</code> for the exact answer for LibreChat.`);
+
+  const $ = (id) => document.getElementById(id);
+  let report = [];
+
+  $("run").onclick = async () => {
+    const targets = $("urls").value.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#")).map((l) => {
+      const p = l.split(/\s+/);
+      return p.length > 1 && /^https?:\/\//.test(p[1]) ? { name: p[0], url: p[1] } : { name: safeHost(p[0]), url: p[0] };
+    });
+    if (!targets.length) return;
+    $("run").disabled = true; $("copy").disabled = true; $("out").hidden = false;
+    const tb = $("out").querySelector("tbody"); tb.innerHTML = ""; report = [];
+    for (let i = 0; i < targets.length; i++) {
+      $("status").textContent = `Checking ${i + 1} of ${targets.length}: ${targets[i].name}`;
+      const r = await check(targets[i]);
+      report.push(r);
+      tb.insertAdjacentHTML("beforeend", `<tr><td><b>${esc(r.name)}</b><br><span class="muted">${esc(r.url)}</span></td>
+        <td class="v ${r.verdict}">${r.verdict}</td><td>${r.notes.map(esc).join("<br>")}</td><td>${esc(r.data || "")}</td><td>${esc(r.ask)}</td></tr>`);
+    }
+    $("status").textContent = `Done. Page origin: ${origin}`;
+    $("run").disabled = false; $("copy").disabled = false;
+  };
+
+  $("copy").onclick = async () => {
+    const lines = [`# App compatibility report (${new Date().toISOString()})`, `Page origin: ${origin}`, "", "| App | Verdict | What happened | Data | What to do |", "|---|---|---|---|---|"];
+    for (const r of report) lines.push(`| ${r.name} | ${r.verdict} | ${r.notes.join("; ")} | ${r.data || ""} | ${r.ask} |`.replace(/\n/g, " "));
+    await navigator.clipboard.writeText(lines.join("\n"));
+    $("status").textContent = "Report copied to the clipboard.";
+  };
+
+  async function check({ name, url }) {
+    const r = { name, url, notes: [], verdict: "ERROR", ask: "", data: "" };
+    // 1) The relay's real request: CORS + credentials, stopping at redirects (a redirect means a login flow).
+    //    Chrome reports the redirect ("opaqueredirect") only if the app's CORS headers allow this page;
+    //    otherwise the request fails like any other CORS block and step 2 decides.
+    let res, t = performance.now();
+    try { res = await fetch(url, { mode: "cors", credentials: "include", redirect: "manual", cache: "no-store" }); }
+    catch (e) { r.corsError = String(e.message || e); }
+    let ms = Math.round(performance.now() - t);
+    if (res && res.type === "opaqueredirect") {
+      r.verdict = "SESSION_APP";
+      r.notes.push(`reachable with your certificate (${ms} ms)`, "redirects you to a login / single sign-on step (SAML, OIDC or the app's login page)");
+      r.ask = "Login-then-cookie app: needs the browser extension or another route. Try the app's API URL too; appcheck.ps1 shows where it redirects.";
+      return slow(r, ms);
+    }
+    if (!res) {
+      // 2) Blocked. Was it CORS, or could the browser not connect at all? An opaque no-cors request tells us:
+      //    success means TLS + your certificate worked and only the CORS read was refused.
+      t = performance.now();
+      try { await fetch(url, { mode: "no-cors", credentials: "include", cache: "no-store" }); r.reach = true; }
+      catch (e) { r.reach = false; r.reachError = String(e.message || e); }
+      ms = Math.max(ms, Math.round(performance.now() - t));
+      if (!r.reach) {
+        r.verdict = "UNREACHABLE_OR_CERT";
+        r.notes.push(`could not connect (${r.reachError})`);
+        r.ask = "Either the browser could not connect with your certificate, or the app redirects to a sign-in server this check cannot follow. Check you can open the URL in this browser, then run appcheck.ps1, which shows which one.";
+        return slow(r, ms);
+      }
+      r.verdict = "NEEDS_CORS";
+      r.notes.push(`reachable with your certificate (${ms} ms)`, "browser blocked reading the response (CORS)");
+      r.ask = "Ask the owner to send Access-Control-Allow-Origin: <LibreChat address> and Access-Control-Allow-Credentials: true. Confirm with appcheck.ps1.";
+      return slow(r, ms);
+    }
+    r.notes.push(`reachable with your certificate (${ms} ms)`);
+    slow(r, ms);
+    r.notes.push(`HTTP ${res.status}${res.headers.get("content-type") ? ", " + res.headers.get("content-type") : ""}`);
+    if (res.status === 401 || res.status === 403) {
+      r.verdict = "NEEDS_LOGIN";
+      r.ask = res.status === 401 ? "Asks for another login (often Windows login). Not reachable through the page relay." : "Your certificate is not authorised for this URL; try one you can open.";
+      return r;
+    }
+    const body = await res.text();
+    const shape = analyse(body, res.headers.get("content-type") || "");
+    r.data = shape.summary;
+
+    // 3) Will the preflight for the relay's extra header pass?
+    let preflightOk = false;
+    try { await fetch(url, { mode: "cors", credentials: "include", redirect: "manual", cache: "no-store", headers: { [RELAY_HEADER]: "appcheck" } }); preflightOk = true; } catch {}
+    r.notes.push(preflightOk ? `custom header ${RELAY_HEADER} allowed` : `custom header ${RELAY_HEADER} refused (preflight)`);
+
+    if (!res.ok) { r.verdict = "ERROR"; r.ask = `App returned ${res.status} for this URL.`; return r; }
+    if (shape.kind !== "list" && shape.kind !== "object") { r.verdict = "NOT_AN_API"; r.ask = "This URL is a web page. Find the JSON API it calls: F12 > Network > Fetch/XHR while you use the page."; return r; }
+    r.verdict = shape.brokerReady ? "READY" : "READY_NEEDS_MAPPING";
+    r.ask = shape.brokerReady ? "Nothing." : "Works; the broker needs a response mapping: " + shape.mapping;
+    if (!preflightOk) r.ask += ` Drop the ${RELAY_HEADER} header in the relay, or ask the owner to allow it.`;
+    return r;
+  }
+
+  function slow(r, ms) { if (ms > 2500) r.notes.push("slow: was there a certificate picker or PIN prompt?"); return r; }
+
+  // ---- JSON shape: find the list of results and guess id / title fields
+  function analyse(body, ct) {
+    const s = body.trimStart();
+    if (!/json/.test(ct) && !s.startsWith("{") && !s.startsWith("[")) return { kind: /html/.test(ct) || /<html/i.test(s) ? "html" : "other", summary: `not JSON (${ct || "no content-type"})` };
+    let j; try { j = JSON.parse(body); } catch { return { kind: "badjson", summary: "JSON did not parse" }; }
+    const list = findList(j, "", 0);
+    if (!list) return { kind: "object", summary: "single object: " + Object.keys(j || {}).slice(0, 10).join(", "), brokerReady: false, mapping: "single object (fetch-style response)" };
+    const keys = flatKeys(list.items[0]);
+    const id = pick(keys, [/^id$/i, /^uri$/i, /^key$/i, /^recordid$/i, /id$/i, /uri$/i, /number(\.value)?$/i]);
+    const title = pick(keys, [/^title$/i, /^name$/i, /title(\.value)?$/i, /name(\.value)?$/i, /^subject$/i, /^displayname$/i]);
+    const path = list.path || "(top-level array)";
+    const brokerReady = ["results", "items"].includes(list.path) && ["id", "recordId"].includes(id) && ["title", "name"].includes(title);
+    return { kind: "list", brokerReady, mapping: `list=${path}, id=${id}, title=${title}`, summary: `${list.items.length} items at '${path}'; id=${id}, title=${title}` };
+  }
+  function findList(n, path, d) {
+    if (Array.isArray(n)) return n.some((x) => x && typeof x === "object" && !Array.isArray(x)) ? { path, items: n.filter((x) => x && typeof x === "object") } : null;
+    if (!n || typeof n !== "object" || d >= 3) return null;
+    for (const [k, v] of Object.entries(n)) { const r = findList(v, path ? `${path}.${k}` : k, d + 1); if (r) return r; }
+    return null;
+  }
+  function flatKeys(o) {
+    const out = [];
+    for (const [k, v] of Object.entries(o || {})) {
+      if (v && typeof v === "object" && !Array.isArray(v)) { for (const [k2, v2] of Object.entries(v)) if (typeof v2 !== "object") out.push(`${k}.${k2}`); }
+      else if (!Array.isArray(v)) out.push(k);
+    }
+    return out;
+  }
+  function pick(keys, pats) { for (const p of pats) { const k = keys.find((x) => p.test(x)); if (k) return k; } return null; }
+  function safeHost(u) { try { return new URL(u).hostname.split(".")[0]; } catch { return u; } }
+  function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+})();
+</script>
+</body>
+</html>

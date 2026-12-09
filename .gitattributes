@@ -1,0 +1,6 @@
+# Keep the bash script runnable after a clone on Windows (core.autocrlf would otherwise add \r).
+*.sh   text eol=lf
+*.ps1  text
+*.html text
+*.md   text
+*.png  binary
