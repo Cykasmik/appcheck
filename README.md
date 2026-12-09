@@ -13,6 +13,9 @@ saml     SESSION_APP          required at TLS          SAML redirect to idp.inte
 oidc     SESSION_APP          required at TLS          OIDC/OAuth redirect to sso.internal.test allowed (incl. X-Acting-Via header)
 kerb     WINDOWS_LOGIN        required at TLS          Windows integrated login (Negotiate)     allowed (incl. X-Acting-Via header)
 html     NOT_AN_API           required at TLS          direct                                   allowed (incl. X-Acting-Via header)
+smlogin  LOGIN_PAGE           required at TLS          direct (SiteMinder sign-in page)         allowed (incl. X-Acting-Via header)
+renego   CERT_RENEGOTIATION   not required at TLS      cert requested after connect: works on TLS 1.2, fails on TLS 1.3
+plain    MIXED_CONTENT        no TLS (plain http)      direct                                   allowed for plain GETs only
 ```
 
 <sub>Trimmed output from the RHEL 9 test run against simulated apps.</sub>
@@ -22,9 +25,11 @@ html     NOT_AN_API           required at TLS          direct                   
 | Question | How it finds out |
 |---|---|
 | **Is a client certificate required?** | Connects once without your cert and once with it |
-| **How does the app sign you in after TLS?** | Reads the response: direct, SAML / OIDC / ADFS redirect, its own login page plus session cookie, or Windows login (Kerberos/NTLM) |
+| **How does the app sign you in after TLS?** | Reads the response: direct, SAML / OIDC / ADFS redirect, its own login page plus session cookie, or Windows login (Kerberos/NTLM). Names the SSO product: SiteMinder, WebSEAL, F5, PingAccess, ADFS, Entra ID, Shibboleth |
+| **Does it ask for the certificate only on some paths?** | Spots IIS-style 403.7 renegotiation and retries on TLS 1.2 to prove it |
+| **Does Windows login work for you?** | Tries your own logon (PowerShell) or Kerberos ticket (`curl --negotiate` on RHEL, after `kinit`) |
 | **Will it let your chat site read it (CORS)?** | Sends a real preflight and GET carrying your chat site's `Origin` |
-| **What does the data look like?** | Finds the result list and guesses the id and title fields, e.g. Content Manager's `Results` / `Uri` / `RecordTitle.Value` |
+| **What does the data look like?** | Finds the result list and guesses the id and title fields, e.g. Content Manager's `Results` / `Uri` / `RecordTitle.Value`. Recognises XML/SOAP and PDF, IE-mode pages, SignalR apps and sign-in pages |
 | **What now?** | A verdict, the exact request to send the app owner, and a draft `apps.yaml` entry |
 
 ## Pick your platform
@@ -88,11 +93,17 @@ Open `appcheck.html` in Chrome, paste the list, and click **Run checks**. It cat
 | Verdict | Meaning | What to do |
 |---|---|---|
 | `READY` | Works through a browser relay as it is | Add it |
-| `READY_NEEDS_MAPPING` | Works, but the data has an unusual shape | Map its list, id and title fields (shown in the output) |
-| `NEEDS_CORS` | Your cert works, but the app won't let your chat site read it | Ask the owner for the two CORS headers printed in the output |
-| `SESSION_APP` | A login step (SAML, OIDC, login page) and then a session cookie | Needs a browser extension or another route; try the app's API URL, which sometimes accepts the cert directly |
-| `WINDOWS_LOGIN` / `NEEDS_LOGIN` | Kerberos/NTLM or another extra login | Not reachable through a page relay |
-| `NOT_AN_API` | The URL is a web page, not data | Find the JSON API the page calls (F12 → Network) |
+| `READY_NEEDS_MAPPING` | Works, but the data has an unusual shape, or is XML or PDF | Map its list, id and title fields (shown in the output) |
+| `NEEDS_CORS` | Your cert works, but the app won't let your chat site read it | Ask the owner for the two CORS headers printed in the output, or use the broker extension |
+| `MIXED_CONTENT` | Plain `http://` app, `https://` chat site: browsers block it | Use the broker extension, or ask for https |
+| `SESSION_APP` | A login step (SAML, OIDC, login page) and then a session cookie | The broker extension renews the sign-in in a background tab; also try the app's API URL, which sometimes accepts the cert directly |
+| `LOGIN_PAGE` | Shows a sign-in page (named, e.g. SiteMinder) even with your cert | As `SESSION_APP` |
+| `WINDOWS_LOGIN` / `NEEDS_LOGIN` | Kerberos/NTLM or another extra login | Works when the address is in the browser's integrated-auth allowlist (Local Intranet zone / `AuthServerAllowlist`); the output says whether your own logon worked |
+| `CERT_RENEGOTIATION` | The cert is requested only on some paths, after connecting; TLS 1.3 browsers can't do that | Ask the owner to require the cert at connection start (IIS: `clientcertnegotiation=enable`) |
+| `RATE_LIMITED` | 429 or 503 | Check again later; the broker retries once by itself |
+| `LEGACY_IE` | An IE-mode / ActiveX page | Look for a newer API; the page can't be read as data |
+| `LIVE_CONNECTION` | Data arrives over WebSockets / SignalR | Needs a dedicated adapter; look for a REST endpoint too |
+| `NOT_AN_API` | The URL is a web page, not data | Find the JSON API the page calls (F12 → Network), or map the HTML with CSS selectors |
 | `NOT_AUTHORISED` | Your cert is accepted but not allowed this URL | Try a URL you can open in the browser |
 | `UNREACHABLE` / `CERT_OR_TLS_FAILED` | Could not connect | Check the URL, the network, and that the right cert is selected |
 | `CERT_NOT_LOADED` (`.sh`) | curl couldn't open your cert or key | Wrong password (use `--pass`), wrong file, or PEM without `--key` |
@@ -120,7 +131,7 @@ The `X-Acting-Via` header in the checks is the marker the relay adds so app logs
 | `appcheck.ps1` | PowerShell 7 on Linux |
 | `appcheck.html` | Chromium with a client certificate in its store |
 
-All three were run against simulated apps covering every verdict: certificate-per-request APIs, a Content Manager-style API, no-CORS and partial-CORS apps, SAML, OIDC, session-cookie, Windows-login and HTML-only apps.
+All three were run against 21 simulated apps covering every verdict: certificate-per-request APIs, a Content Manager-style API, no-CORS and partial-CORS apps, SAML, OIDC, session-cookie, Windows-login (fake and real Kerberos), HTML-only, SOAP, PDF, rate-limited, IE-mode, SignalR, SiteMinder, IIS renegotiation, optional-cert and plain-http apps. The RHEL Kerberos check was run with a real ticket from an MIT KDC.
 
 **Not yet tested:** Windows PowerShell 5.1, the Windows certificate store and smartcard PIN prompts, and Git Bash on real Windows. Reports from real environments are very welcome.
 

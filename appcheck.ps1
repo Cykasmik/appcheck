@@ -9,6 +9,8 @@
                                          (direct, SAML, OIDC, login page + session cookie, Windows login)
     3. a CORS preflight as LibreChat  -> will the app let the LibreChat page read it?
     4. a GET carrying LibreChat's Origin
+  and, only when the answer calls for it, a TLS 1.2 retry (certificate renegotiation) and a
+  Windows-login attempt with your own logon (Kerberos/NTLM apps).
   It then gives a verdict per app, what to ask for, and a draft apps.yaml entry.
 
   Use read-only URLs only (a search or "get record" API URL is ideal).
@@ -81,10 +83,12 @@ Write-Host "Using certificate: $($cert.Subject)  (issuer: $($cert.Issuer), expir
 Write-Host "Testing as LibreChat origin: $LibreChatOrigin`n"
 
 # ---------------------------------------------------------------- HTTP
-function New-Client([bool]$withCert) {
+function New-Client([bool]$withCert, [string]$mode = "") {
   $h = New-Object System.Net.Http.HttpClientHandler
   $h.AllowAutoRedirect = $false
   $h.UseCookies = $false
+  if ($mode -eq "tls12") { try { $h.SslProtocols = [Security.Authentication.SslProtocols]::Tls12 } catch {} }
+  if ($mode -eq "windows") { $h.UseDefaultCredentials = $true }
   if ($withCert) {
     $h.ClientCertificateOptions = [System.Net.Http.ClientCertificateOption]::Manual
     [void]$h.ClientCertificates.Add($cert)
@@ -95,6 +99,22 @@ function New-Client([bool]$withCert) {
 }
 $noCertClient = New-Client $false
 $certClient = New-Client $true
+$tls12Client = New-Client $true "tls12"
+$winClient = New-Client $false "windows"
+
+# Name the single sign-on product from a URL, headers or page (same fingerprints as the broker).
+function Get-Gateway([string]$t) {
+  if ($t -match "siteminderagent|SMSESSION|login\.fcc") { return "SiteMinder" }
+  if ($t -match "pkmslogin|PD-S-SESSION-ID|webseal") { return "IBM WebSEAL" }
+  if ($t -match "my\.policy|MRHSession|F5_ST|/vdesk/") { return "F5 access gateway" }
+  if ($t -match "pingaccess|/pa/oidc|PA\.[A-Za-z]+=") { return "PingAccess" }
+  if ($t -match "/adfs/ls|wa=wsignin|wsfed") { return "ADFS" }
+  if ($t -match "login\.microsoftonline\.com|login\.windows\.net") { return "Microsoft Entra ID" }
+  if ($t -match "Shibboleth\.sso|/idp/profile/SAML2") { return "Shibboleth" }
+  if ($t -match "SAMLRequest|SAMLResponse|/saml2?/") { return "SAML" }
+  if ($t -match "response_type=|/protocol/openid-connect/|/oauth2?/authorize") { return "OIDC/OAuth" }
+  return ""
+}
 
 function Get-Inner([Exception]$e) { while ($e.InnerException) { $e = $e.InnerException }; return $e.Message }
 
@@ -156,9 +176,12 @@ function Pick([string[]]$keys, [string[]]$patterns) {
 }
 
 function Get-Shape([string]$body, [string]$contentType) {
+  if ($contentType -match "pdf") { return [pscustomobject]@{ Kind = "pdf"; Summary = "PDF document (the broker extracts its text)"; BrokerReady = $false } }
   $looksJson = ($contentType -match "json") -or ($body.TrimStart().StartsWith("{")) -or ($body.TrimStart().StartsWith("["))
   if (-not $looksJson) {
-    $kind = if ($contentType -match "html" -or $body -match "<html") { "html" } elseif (-not $body) { "empty" } else { "other" }
+    if ($contentType -match "html" -or $body -match "<html") { return [pscustomobject]@{ Kind = "html"; Summary = "web page ($contentType)"; BrokerReady = $false } }
+    if ($contentType -match "xml" -or $body.TrimStart().StartsWith("<")) { return [pscustomobject]@{ Kind = "xml"; Summary = "XML (the broker maps it with paths like Envelope.Body.Result)"; BrokerReady = $false } }
+    $kind = if (-not $body) { "empty" } else { "other" }
     return [pscustomobject]@{ Kind = $kind; Summary = "not JSON ($contentType)"; BrokerReady = $false }
   }
   try { $json = $body | ConvertFrom-Json } catch { return [pscustomobject]@{ Kind = "badjson"; Summary = "JSON did not parse"; BrokerReady = $false } }
@@ -198,7 +221,10 @@ function Test-App($t) {
     $r.Ask = if ($r.Verdict -eq "UNREACHABLE") { "Check the URL / network path from this machine." } else { "Check your cert is the one this app trusts, and that this machine trusts the app's server cert." }
     return [pscustomobject]$r
   }
-  $r.Cert = if (-not $a.Ok) { "required at TLS (no cert = connection refused)" } elseif ($a.Status -eq $b.Status) { "not required at TLS (same response without it)" } else { "optional at TLS (no cert -> $($a.Status), with cert -> $($b.Status))" }
+  $r.Cert = if ($u.Scheme -eq "http") { "no TLS (plain http): a certificate can't be used" }
+    elseif (-not $a.Ok) { "required at TLS (no cert = connection refused)" }
+    elseif ($a.Status -eq $b.Status -and $a.Body -eq $b.Body) { "not required at TLS (same response without it)" }
+    else { "optional at TLS (no cert -> $($a.Status), with cert -> $($b.Status); the responses differ)" }
 
   # 2) sign-in after TLS
   $loc = $b.H["location"]; $www = $b.H["www-authenticate"]; $ct = $b.H["content-type"]
@@ -216,6 +242,14 @@ function Test-App($t) {
   elseif ($b.Status -eq 401 -and $www -match "Basic") { $signin = "HTTP Basic login" }
   elseif ($b.Status -eq 401) { $signin = "401 ($www)" }
   elseif ($b.Status -eq 403) { $signin = "403: cert accepted at TLS but not authorised for this URL" }
+  $page = $b.Body
+  $gw = Get-Gateway ("$loc " + ($b.SetCookies -join " ") + " $page")
+  if ($signin -match "^(SAML|OIDC|ADFS|redirect to )" -and $gw) { $signin += " [$gw]" }
+  if ($b.Status -eq 403 -and $page -match "403\.7|client certificate|certificate required") {
+    $signin = "certificate requested after the connection opened (renegotiation)"
+    $r12 = Invoke-Probe $tls12Client "GET" $t.Url $null
+    if ($r12.Ok -and $r12.Status -ge 200 -and $r12.Status -lt 300) { $signin += ": works on TLS 1.2, fails on TLS 1.3" }
+  }
   $r.SignIn = $signin
   $cookieNames = @($b.SetCookies | ForEach-Object { ($_ -split "=", 2)[0] }) -join ", "
   $r.SessionCookie = if ($cookieNames) { $cookieNames } else { "" }
@@ -238,20 +272,41 @@ function Test-App($t) {
 
   # 5) verdict
   $direct = ($signin -eq "direct") -and $b.Status -ge 200 -and $b.Status -lt 300
-  if ($direct -and $shape.Kind -in @("html", "other", "empty")) {
-    $r.Verdict = "NOT_AN_API"; $r.Ask = "This URL returns a web page. Find the JSON API the page itself calls (F12 > Network > Fetch/XHR while you search)."
+  $mixed = ($LibreChatOrigin -like "https://*") -and ($u.Scheme -eq "http")
+  $isHtml = $shape -and $shape.Kind -eq "html"
+  if ($direct -and $isHtml -and $page -match "X-UA-Compatible[^>]+IE=(5|7|8|9|10|EmulateIE)|new\s+ActiveXObject|<object[^>]+classid=") {
+    $r.Verdict = "LEGACY_IE"; $r.Ask = "An Internet Explorer-mode page (IE mode / ActiveX). Look for a newer API on the same server; the page itself can't be read as data."
+  } elseif ($direct -and $isHtml -and $page -match "signalr|new\s+WebSocket\(|sockjs|stomp\.js" -and $page -notmatch "<table|<li") {
+    $r.Verdict = "LIVE_CONNECTION"; $r.Ask = "Loads its data over WebSockets/SignalR, not plain requests. Needs a dedicated adapter; look for a REST endpoint too."
+  } elseif ($direct -and $isHtml -and ($gw -or $page -match "<input[^>]+type=[`"']?password|j_security_check|SAMLRequest")) {
+    $named = if ($gw) { " ($gw)" } else { "" }
+    $r.Verdict = "LOGIN_PAGE"; $r.Ask = "Shows a sign-in page$named even with your certificate. The app needs its SSO session first: use the broker extension (it renews sign-in in a background tab), or find an API URL that accepts the certificate directly."
+  } elseif ($direct -and $shape.Kind -in @("html", "other", "empty")) {
+    $r.Verdict = "NOT_AN_API"; $r.Ask = "This URL returns a web page. Best: find the JSON API the page calls (F12 > Network > Fetch/XHR while you search). Otherwise the broker can read the page with CSS selectors (format: html, response.list: 'tr.result')."
+  } elseif ($direct -and $mixed) {
+    $r.Verdict = "MIXED_CONTENT"; $r.Ask = "Plain http:// app and LibreChat is https://: browsers block the page relay. Use the broker extension, or ask the owner for https."
   } elseif ($direct -and $simpleOk) {
     if ($shape.BrokerReady) { $r.Verdict = "READY" } else { $r.Verdict = "READY_NEEDS_MAPPING" }
-    $r.Ask = if ($shape.BrokerReady) { "Nothing." } else { "Nothing from the owner. The broker needs a response mapping for this shape." }
+    $r.Ask = if ($shape.BrokerReady) { "Nothing." } elseif ($shape.Kind -eq "pdf") { "Nothing from the owner. PDFs are read as text: use this URL pattern as the fetch path." } else { "Nothing from the owner. The broker needs a response mapping for this shape." }
     if (-not $preOk) { $r.Ask += " Drop the $ExtraHeader header in the relay, or ask the owner to allow it." }
   } elseif ($direct) {
     $r.Verdict = "NEEDS_CORS"
     $r.Ask = "Ask the owner to return 'Access-Control-Allow-Origin: $LibreChatOrigin' and 'Access-Control-Allow-Credentials: true' (and allow the $ExtraHeader header on OPTIONS)."
+  } elseif ($b.Status -in @(429, 503)) {
+    $r.Verdict = "RATE_LIMITED"; $r.Ask = "Busy or rate-limiting (HTTP $($b.Status), Retry-After: $($b.H['retry-after'])). Run the check again later; the broker retries once by itself."
   } elseif ($signin -match "Windows integrated") {
-    $r.Verdict = "WINDOWS_LOGIN"; $r.Ask = "Kerberos/NTLM: not reachable through the page relay. Needs the extension, a desktop helper, or AD constrained delegation."
+    $r.Verdict = "WINDOWS_LOGIN"
+    $r.Ask = "Kerberos/NTLM. Works through the page relay when the address is in the browser's integrated-auth allowlist (Windows: Local Intranet zone; Chrome policy AuthServerAllowlist) and the app allows CORS; the extension avoids the CORS part."
+    $w = Invoke-Probe $winClient "GET" $t.Url $null
+    if ($w.Ok -and $w.Status -ge 200 -and $w.Status -lt 300) { $r.Ask += " Your Windows login works for it (HTTP $($w.Status))." }
+    else { $r.Ask += " Your Windows login was not accepted (HTTP $($w.Status)); check the address is in the Local Intranet zone." }
+  } elseif ($signin -match "^certificate requested") {
+    $r.Verdict = "CERT_RENEGOTIATION"
+    $r.Ask = "The server asks for the certificate only on some paths, by renegotiating. TLS 1.3 browsers can't do that. Ask the owner to require the certificate at connection start for the site (IIS: clientcertnegotiation=enable), or keep TLS 1.2 on it."
   } elseif ($signin -match "SAML|OIDC|ADFS|login page|redirect") {
     $r.Verdict = "SESSION_APP"
-    $r.Ask = "Uses a login flow then a session cookie. Needs the browser extension or the server-side browser route. Also try the app's API URL: APIs sometimes accept the cert directly."
+    $named = if ($gw) { " ($gw)" } else { "" }
+    $r.Ask = "Uses a login flow$named then a session cookie. The broker extension handles it (renews sign-in in a background tab); the page relay can't follow the redirect. Also try the app's API URL: APIs sometimes accept the cert directly."
   } elseif ($signin -match "^403") {
     $r.Verdict = "NOT_AUTHORISED"; $r.Ask = "Try a URL you can open in the browser; this one is forbidden for your cert."
   } else {
@@ -274,7 +329,7 @@ foreach ($r in $results) { Write-Host ("{0,-18} {1,-20} {2}" -f $r.Name, $r.Verd
 
 # draft apps.yaml for anything the page relay can reach
 $y = @("# Draft generated by appcheck.ps1 $(Get-Date -Format s). Review before use.", "apps:")
-foreach ($r in $results | Where-Object { $_.Verdict -in @("READY", "READY_NEEDS_MAPPING", "NEEDS_CORS") }) {
+foreach ($r in $results | Where-Object { $_.Verdict -in @("READY", "READY_NEEDS_MAPPING", "NEEDS_CORS", "MIXED_CONTENT") }) {
   $u = [Uri]$r.Url
   $base = $u.GetLeftPart([UriPartial]::Authority)
   $y += "  $($r.Name):"
@@ -287,7 +342,8 @@ foreach ($r in $results | Where-Object { $_.Verdict -in @("READY", "READY_NEEDS_
     $y += "    # response mapping (needed when not results/items + id/title):"
     $y += "    #   list: $($r.Shape.ListPath)   id: $($r.Shape.Id)   title: $($r.Shape.Title)   url: $($r.Shape.Url)   snippet: $($r.Shape.Snippet)"
   }
-  if ($r.Verdict -eq "NEEDS_CORS") { $y += "    # BLOCKED until the owner allows $LibreChatOrigin (CORS)" }
+  if ($r.Verdict -eq "NEEDS_CORS") { $y += "    # BLOCKED until the owner allows $LibreChatOrigin (CORS), or use the extension: relay: extension" }
+  if ($r.Verdict -eq "MIXED_CONTENT") { $y += "    relay: extension   # http:// app: only the extension can reach it from an https page" }
 }
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $jsonPath = Join-Path $OutDir "appcheck-$stamp.json"

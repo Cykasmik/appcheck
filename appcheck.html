@@ -19,7 +19,8 @@
   th { font-weight: 600; background: #f6f8fa; }
   .v { font-weight: 600; white-space: nowrap; }
   .v.READY { color: var(--ok); } .v.READY_NEEDS_MAPPING { color: var(--ok); }
-  .v.NEEDS_CORS, .v.SESSION_APP, .v.NEEDS_LOGIN, .v.NOT_AN_API { color: var(--warn); }
+  .v.NEEDS_CORS, .v.SESSION_APP, .v.NEEDS_LOGIN, .v.NOT_AN_API, .v.MIXED_CONTENT, .v.LOGIN_PAGE, .v.RATE_LIMITED, .v.CERT_RENEGOTIATION { color: var(--warn); }
+  .v.LEGACY_IE, .v.LIVE_CONNECTION, .v.NOT_AUTHORISED { color: var(--bad); }
   .v.UNREACHABLE_OR_CERT, .v.ERROR { color: var(--bad); }
   .muted { color: var(--muted); } code { font: 12px ui-monospace, Consolas, monospace; }
   .note { background: #fff8c5; border: 1px solid #d4a72c66; padding: 10px 12px; border-radius: 6px; margin: 12px 0; }
@@ -88,6 +89,12 @@ cm9      https://cm.example.com/ServiceAPI/Record?q=anyWord:test&amp;format=json
 
   async function check({ name, url }) {
     const r = { name, url, notes: [], verdict: "ERROR", ask: "", data: "" };
+    if (location.protocol === "https:" && /^http:/i.test(url)) {
+      r.verdict = "MIXED_CONTENT";
+      r.notes.push("plain http:// app, and this page is https://: the browser blocks it before sending");
+      r.ask = "The page relay can't reach it. Use the broker extension, or ask the owner for https.";
+      return r;
+    }
     // 1) The relay's real request: CORS + credentials, stopping at redirects (a redirect means a login flow).
     //    Chrome reports the redirect ("opaqueredirect") only if the app's CORS headers allow this page;
     //    otherwise the request fails like any other CORS block and step 2 decides.
@@ -98,7 +105,7 @@ cm9      https://cm.example.com/ServiceAPI/Record?q=anyWord:test&amp;format=json
     if (res && res.type === "opaqueredirect") {
       r.verdict = "SESSION_APP";
       r.notes.push(`reachable with your certificate (${ms} ms)`, "redirects you to a login / single sign-on step (SAML, OIDC or the app's login page)");
-      r.ask = "Login-then-cookie app: needs the browser extension or another route. Try the app's API URL too; appcheck.ps1 shows where it redirects.";
+      r.ask = "Login-then-cookie app: the broker extension handles it (it renews sign-in in a background tab). Try the app's API URL too; appcheck.ps1 / appcheck.sh show which sign-in product it redirects to.";
       return slow(r, ms);
     }
     if (!res) {
@@ -122,12 +129,19 @@ cm9      https://cm.example.com/ServiceAPI/Record?q=anyWord:test&amp;format=json
     r.notes.push(`reachable with your certificate (${ms} ms)`);
     slow(r, ms);
     r.notes.push(`HTTP ${res.status}${res.headers.get("content-type") ? ", " + res.headers.get("content-type") : ""}`);
-    if (res.status === 401 || res.status === 403) {
-      r.verdict = "NEEDS_LOGIN";
-      r.ask = res.status === 401 ? "Asks for another login (often Windows login). Not reachable through the page relay." : "Your certificate is not authorised for this URL; try one you can open.";
+    const body = await res.text();
+    if (res.status === 403 && /403\.7|client certificate|certificate required/i.test(body)) {
+      r.verdict = "CERT_RENEGOTIATION";
+      r.ask = "The server asks for your certificate only on some paths, by renegotiating; browsers on TLS 1.3 can't. Ask the owner to require the certificate at connection start (IIS: clientcertnegotiation=enable).";
       return r;
     }
-    const body = await res.text();
+    if (res.status === 401) {
+      r.verdict = "NEEDS_LOGIN";
+      r.ask = "Wants another login, often Windows login (Kerberos/NTLM) that this browser didn't do. Add the address to the Local Intranet zone / Chrome's AuthServerAllowlist policy, then check again. appcheck.ps1 shows the login type.";
+      return r;
+    }
+    if (res.status === 403) { r.verdict = "NOT_AUTHORISED"; r.ask = "Your certificate is not authorised for this URL; try one you can open."; return r; }
+    if (res.status === 429 || res.status === 503) { r.verdict = "RATE_LIMITED"; r.ask = `Busy or rate-limiting (HTTP ${res.status}). Check again later; the broker retries once by itself.`; return r; }
     const shape = analyse(body, res.headers.get("content-type") || "");
     r.data = shape.summary;
 
@@ -137,7 +151,19 @@ cm9      https://cm.example.com/ServiceAPI/Record?q=anyWord:test&amp;format=json
     r.notes.push(preflightOk ? `custom header ${RELAY_HEADER} allowed` : `custom header ${RELAY_HEADER} refused (preflight)`);
 
     if (!res.ok) { r.verdict = "ERROR"; r.ask = `App returned ${res.status} for this URL.`; return r; }
-    if (shape.kind !== "list" && shape.kind !== "object") { r.verdict = "NOT_AN_API"; r.ask = "This URL is a web page. Find the JSON API it calls: F12 > Network > Fetch/XHR while you use the page."; return r; }
+    if (shape.kind === "html") {
+      const gw = gateway(body);
+      if (/X-UA-Compatible[^>]+IE=(5|7|8|9|10|EmulateIE)|new\s+ActiveXObject|<object[^>]+classid=/i.test(body)) { r.verdict = "LEGACY_IE"; r.ask = "An Internet Explorer-mode page (IE mode / ActiveX). Look for a newer API on the same server; the page itself can't be read as data."; return r; }
+      if (/signalr|new\s+WebSocket\(|sockjs|stomp\.js/i.test(body) && !/<table|<li/i.test(body)) { r.verdict = "LIVE_CONNECTION"; r.ask = "Loads its data over WebSockets/SignalR, not plain requests. Needs a dedicated adapter; look for a REST endpoint too."; return r; }
+      if (gw || /<input[^>]+type=["']?password|j_security_check|SAMLRequest/i.test(body)) { r.verdict = "LOGIN_PAGE"; r.ask = `Shows a sign-in page${gw ? ` (${gw})` : ""}. The broker extension can renew the sign-in in a background tab; or find an API URL that accepts the certificate directly.`; return r; }
+    }
+    if (shape.kind === "xml" || shape.kind === "pdf") {
+      r.verdict = "READY_NEEDS_MAPPING";
+      r.ask = shape.kind === "pdf" ? "Works; PDFs are read as text: use this URL pattern as the fetch path." : "Works; the broker maps XML with paths like Envelope.Body.Result.";
+      if (!preflightOk) r.ask += ` Drop the ${RELAY_HEADER} header in the relay, or ask the owner to allow it.`;
+      return r;
+    }
+    if (shape.kind !== "list" && shape.kind !== "object") { r.verdict = "NOT_AN_API"; r.ask = "This URL is a web page. Best: find the JSON API it calls (F12 > Network > Fetch/XHR while you use the page). Otherwise the broker can read the page with CSS selectors (format: html)."; return r; }
     r.verdict = shape.brokerReady ? "READY" : "READY_NEEDS_MAPPING";
     r.ask = shape.brokerReady ? "Nothing." : "Works; the broker needs a response mapping: " + shape.mapping;
     if (!preflightOk) r.ask += ` Drop the ${RELAY_HEADER} header in the relay, or ask the owner to allow it.`;
@@ -147,8 +173,17 @@ cm9      https://cm.example.com/ServiceAPI/Record?q=anyWord:test&amp;format=json
   function slow(r, ms) { if (ms > 2500) r.notes.push("slow: was there a certificate picker or PIN prompt?"); return r; }
 
   // ---- JSON shape: find the list of results and guess id / title fields
+  function gateway(t) {
+    const g = [[/siteminderagent|SMSESSION|login\.fcc/i, "SiteMinder"], [/pkmslogin|PD-S-SESSION-ID|webseal/i, "IBM WebSEAL"], [/my\.policy|MRHSession|F5_ST|\/vdesk\//i, "F5 access gateway"],
+      [/pingaccess|\/pa\/oidc/i, "PingAccess"], [/\/adfs\/ls|wa=wsignin|wsfed/i, "ADFS"], [/login\.microsoftonline\.com|login\.windows\.net/i, "Microsoft Entra ID"],
+      [/Shibboleth\.sso|\/idp\/profile\/SAML2/i, "Shibboleth"], [/SAMLRequest|SAMLResponse/i, "SAML"]];
+    for (const [re, n] of g) if (re.test(t)) return n;
+    return "";
+  }
   function analyse(body, ct) {
     const s = body.trimStart();
+    if (/pdf/i.test(ct)) return { kind: "pdf", summary: "PDF document (the broker extracts its text)" };
+    if (!/json|html/i.test(ct) && (/xml/i.test(ct) || s.startsWith("<?xml"))) return { kind: "xml", summary: "XML" };
     if (!/json/.test(ct) && !s.startsWith("{") && !s.startsWith("[")) return { kind: /html/.test(ct) || /<html/i.test(s) ? "html" : "other", summary: `not JSON (${ct || "no content-type"})` };
     let j; try { j = JSON.parse(body); } catch { return { kind: "badjson", summary: "JSON did not parse" }; }
     const list = findList(j, "", 0);
